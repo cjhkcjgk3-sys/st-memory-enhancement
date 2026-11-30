@@ -128,13 +128,17 @@
 
                                 <!-- 分步填表 -->
                                 <div id="step_by_step_options" style="padding-left: 20px; width: calc(100% - 20px);">
-                                    <div class="checkbox_label" style="display: flex; align-items: center;">
+                                    <div class="checkbox_label" style="display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
                                         <input type="checkbox" id="step_by_step_use_main_api" checked><span
                                             data-i18n="Use main API">使用主API</span>
                                         <div class="menu_button menu_button_icon" id="trigger_step_by_step_button"
                                             style="margin-left: 10px;">
                                             <i class="fa-solid fa-play"></i><a data-i18n="Fill now">立即填表</a>
                                         </div>
+                                        <label for="step_by_step_floor">楼层</label>
+                                        <input type="number" id="step_by_step_floor" class="margin0 text_pole"
+                                            style="width: 5em;" min="0" step="1" inputmode="numeric" placeholder="最新"
+                                            title="填消息上显示的楼层号，留空补最新可见的 AI 回复" />
                                         <label for="separateReadContextLayers" style="margin-left: 10px;">上下文层数</label>
                                         <input type="number" id="separateReadContextLayers" class="margin0 text_pole"
                                             style="width: 50px;" min="1" value="1" />

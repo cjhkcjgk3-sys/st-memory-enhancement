@@ -588,12 +588,7 @@ function inferColumnsFromContent(content) {
 * @returns {string} 提取的聊天记录字符串
 */
 async function getRecentChatHistory(chat, chatStairs, ignoreUserSent = false, tokenLimit = 0) {
-    let filteredChat = chat;
-
-    // 处理忽略用户发送消息的情况
-    if (ignoreUserSent && chat.length > 0) {
-        filteredChat = chat.filter(c => c.is_user === false);
-    }
+    const filteredChat = chat.filter(message => message.is_system !== true && (!ignoreUserSent || message.is_user === false));
 
     // 有效记录提示
     if (filteredChat.length < chatStairs && tokenLimit === 0) {
@@ -606,8 +601,7 @@ async function getRecentChatHistory(chat, chatStairs, ignoreUserSent = false, to
     // 从最新记录开始逆序遍历
     for (let i = filteredChat.length - 1; i >= 0; i--) {
         // 格式化消息并清理标签
-        const currentStr = `${filteredChat[i].name}: ${filteredChat[i].mes}`
-            .replace(/<tableEdit>[\s\S]*?<\/tableEdit>/g, '');
+        const currentStr = `${filteredChat[i].name}: ${stripTableEditBlocks(filteredChat[i].mes)}`;
 
         // 计算Token
         const tokens = await estimateTokenCount(currentStr);
@@ -834,42 +828,36 @@ export async function importRebuildTemplate() {
     input.click();
 }
 
-/**
- * 手动触发一次分步填表
- */
-export async function triggerStepByStepNow() {
-    console.log('[Memory Enhancement] Manually triggering step-by-step update...');
-    TableTwoStepSummary("manual")
+function stripTableEditBlocks(text) {
+    return String(text ?? '').replace(/<tableEdit\b[^>]*>[\s\S]*?(?:<\/tableEdit\s*>|$)/gi, '').trim();
 }
 
-/**
- * 执行增量更新（可用于普通刷新和分步总结）
- * @param {string} chatToBeUsed - 要使用的聊天记录, 为空则使用最近的聊天记录
- * @param {string} originTableText - 当前表格的文本表示
- * @param {Array} referencePiece - 参考用的piece
- * @param {boolean} useMainAPI - 是否使用主API
- * @param {boolean} silentUpdate - 是否静默更新,不显示操作确认
- * @param {boolean} [isSilentMode=false] - 是否以静默模式运行API调用（不显示加载提示）
- * @returns {Promise<string>} 'success', 'suspended', 'error', or empty
- */
-export async function executeIncrementalUpdateFromSummary(
-    chatToBeUsed = '',
-    originTableText,
-    finalPrompt,
-    referencePiece,
-    useMainAPI,
-    silentUpdate = USER.tableBaseSetting.bool_silent_refresh,
-    isSilentMode = false
-) {
+/** 手动触发一次分步填表。 */
+export async function triggerStepByStepNow() {
+    const input = document.getElementById('step_by_step_floor');
+    const value = input?.value.trim() ?? '';
+    if (input?.validity.badInput || (value && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))))) {
+        EDITOR.warning('楼层号请输入非负整数。');
+        return;
+    }
+    return TableTwoStepSummary('manual', value === '' ? undefined : Number(value));
+}
+
+export async function executeIncrementalUpdateFromSummary({
+    chat, floor, target, sheets, savedTables, visibleHistory, originTableText, finalPrompt, useMainAPI, isSilentMode, canApply,
+}) {
     if (!SYSTEM.lazy('executeIncrementalUpdate', 1000)) return '';
 
     try {
-        const requestContext = captureTableContext(USER.getContext().chat, referencePiece);
-        if (!requestContext) throw new Error('当前聊天没有可保存表格的消息');
-        DERIVED.any.waitingPiece = referencePiece;
         const separateReadContextLayers = Number($('#separateReadContextLayers').val());
-        const contextChats = await getRecentChatHistory(USER.getContext().chat, separateReadContextLayers, true);
-        const summaryChats = chatToBeUsed;
+        const contextChats = visibleHistory.length && separateReadContextLayers > 0
+            ? await getRecentChatHistory(visibleHistory, separateReadContextLayers, true)
+            : '';
+        const summaryChats = stripTableEditBlocks(target.mes);
+        if (!summaryChats) {
+            EDITOR.warning('本楼没有可用于填表的正文。');
+            return 'error';
+        }
 
         // 获取角色世界书内容
         let lorebookContent = '';
@@ -915,20 +903,14 @@ export async function executeIncrementalUpdateFromSummary(
             return 'error';
         }
 
-        const replacePlaceholders = (text) => {
-            if (typeof text !== 'string') return '';
-            text = text.replace(/(?<!\\)\$0/g, () => originTableText);
-            text = text.replace(/(?<!\\)\$1/g, () => contextChats);
-            text = text.replace(/(?<!\\)\$2/g, () => summaryChats);
-            text = text.replace(/(?<!\\)\$3/g, () => finalPrompt);
-            text = text.replace(/(?<!\\)\$4/g, () => lorebookContent);
-            return text;
-        };
+        const parts = [originTableText, contextChats, summaryChats, finalPrompt, lorebookContent];
 
         // 完整处理消息数组，替换每个消息中的占位符
         const processedMessages = promptMessages.map(msg => ({
             ...msg,
-            content: replacePlaceholders(msg.content)
+            content: typeof msg.content === 'string'
+                ? msg.content.replace(/(?<!\\)\$([0-4])/g, (_, index) => parts[index])
+                : '',
         }));
 
         // 将处理后的完整消息数组传递给API请求处理函数
@@ -945,6 +927,7 @@ export async function executeIncrementalUpdateFromSummary(
             console.log('Estimated token count:', estimateTokenCount(systemPromptForApi + (userPromptForApi || '')));
         }
 
+        if (!canApply()) throw new Error('聊天、楼层或表格已变化，本次填表已取消');
         let rawContent;
         if (useMainAPI) { // Using Main API
             try {
@@ -991,19 +974,37 @@ export async function executeIncrementalUpdateFromSummary(
             return 'error';
         }
 
-        try {
-            // 将提取到的、未经修改的原始指令数组传递给执行器
-            if (!sameTableContext(requestContext, USER.getContext().chat, USER.getChatPiece()?.piece))
-                throw new Error('聊天或表格已变化，本次填表结果未写入');
-            if (!executeTableEditActions(matches, referencePiece)) return 'error';
-        } catch (e) {
-            EDITOR.error("执行表格操作指令时出错: ", e.message, e);
+        if (!canApply()) throw new Error('聊天、楼层或表格已变化，本次填表结果未写入');
+
+        const previousHashes = target.hash_sheets;
+        const restore = () => {
+            BASE.sheetsData.context = savedTables;
+            if (previousHashes === undefined) delete target.hash_sheets;
+            else target.hash_sheets = previousHashes;
+        };
+        // 切开原记录和本次写入，保存失败时可以恢复原数据。
+        BASE.sheetsData.context = [...savedTables];
+        target.hash_sheets = { ...previousHashes };
+        if (!executeTableEditActions(matches, target, sheets)) {
+            restore();
             return 'error';
         }
-        await USER.saveChat()
-        BASE.refreshContextView();
-        updateSystemMessageTableStatus();
-        EDITOR.success('独立填表完成！');
+
+        const writtenTables = BASE.sheetsData.context;
+        const writtenHashes = target.hash_sheets;
+        try {
+            await USER.saveChat();
+        } catch (error) {
+            if (USER.getContext().chat === chat && chat[floor] === target &&
+                BASE.sheetsData.context === writtenTables && target.hash_sheets === writtenHashes) restore();
+            throw error;
+        }
+        if (USER.getContext().chat === chat) {
+            DERIVED.any.chatSheetMap = {};
+            BASE.refreshContextView();
+            updateSystemMessageTableStatus();
+        }
+        EDITOR.success(`独立填表完成（第 ${floor} 楼）！`);
         return 'success';
 
     } catch (error) {

@@ -234,7 +234,7 @@ export class Sheet extends SheetBase {
      * 获取表格内容的提示词，可以通过指定['title', 'node', 'headers', 'rows', 'editRules']中的部分，只获取部分内容
      * @returns 表格内容提示词
      */
-    getTableText(index, customParts = ['title', 'node', 'headers', 'rows', 'editRules']) {
+    getTableText(index, customParts = ['title', 'node', 'headers', 'rows', 'editRules'], chat) {
         if (this.triggerSend && this.triggerSendDeep < 1) return ''; // 如果触发深度=0，则不发送，可以用作信息一览表
         // 修复：损坏/空结构（hashSheet 为空、无首行、origin 单元格缺失）时提前返回，避免后续取 .data 抛错
         if (!this.hashSheet || !Array.isArray(this.hashSheet) || this.hashSheet.length === 0 ||
@@ -253,7 +253,7 @@ export class Sheet extends SheetBase {
 
 
         if (rows && this.triggerSend) {
-            const chats = USER.getContext().chat;
+            const chats = chat ?? USER.getContext().chat;
             // 提取所有聊天内容中的 content 值
             const chat_content = getLatestChatHistory(chats, this.triggerSendDeep)
             rows = this.getSheetCSV(true, 'value', row => {

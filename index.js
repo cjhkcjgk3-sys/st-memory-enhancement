@@ -19,7 +19,7 @@ import { initExternalDataAdapter } from './external-data-adapter.js';
 
 console.log("______________________记忆插件：开始加载______________________")
 
-const VERSION = '2.2.20'
+const VERSION = '2.2.21'
 
 const editErrorInfo = {
     forgotCommentTag: false,
@@ -175,8 +175,8 @@ export function findNextChatWhitTableData(startIndex, isIncludeStartIndex = fals
  * 搜寻最后一个含有表格数据的消息，并生成提示词
  * @returns 生成的完整提示词
  */
-export function initTableData(eventData, writeOnly = false) {
-    const allPrompt = USER.tableBaseSetting.message_template.replace('{{tableData}}', getTablePrompt(eventData, false, writeOnly))
+export function initTableData(eventData, writeOnly = false, tablePrompt = getTablePrompt(eventData, false, writeOnly)) {
+    const allPrompt = USER.tableBaseSetting.message_template.replace('{{tableData}}', () => tablePrompt)
     const promptContent = replaceUserTag(allPrompt)  //替换所有的<user>标签
     return writeOnly ? promptContent + '\n当前已关闭 AI 读表，只提供表头和填写规则，不提供已有数据行。不要猜测已有行或行号；无法确定操作时输出空的 tableEdit 标签。' : promptContent;
 }
@@ -197,14 +197,17 @@ export function getTablePrompt(eventData, isPureData = false, writeOnly = false)
  * @returns {string} 表格相关提示词
  */
 export function getTablePromptByPiece(piece, isPureData = false, writeOnly = false) {
-    const {hash_sheets} = piece
-    const sheets = BASE.hashSheetsToSheets(hash_sheets)
+    return getTablePromptFromSheets(BASE.hashSheetsToSheets(piece.hash_sheets), isPureData, writeOnly);
+}
+
+export function getTablePromptFromSheets(sheets, isPureData = false, writeOnly = false, chat) {
+    const visibleSheets = sheets
         .filter(sheet => sheet.enable)
         .map((sheet, index) => ({ sheet, index }))
         .filter(({ sheet }) => sheet.sendToContext !== false);
     const customParts = writeOnly ? ['title', 'node', 'headers', 'editRules'] :
         isPureData ? ['title', 'headers', 'rows'] : ['title', 'node', 'headers', 'rows', 'editRules'];
-    const sheetDataPrompt = sheets.map(({ sheet, index }) => sheet.getTableText(index, customParts, piece)).join('\n')
+    const sheetDataPrompt = visibleSheets.map(({ sheet, index }) => sheet.getTableText(index, customParts, chat)).join('\n')
     return sheetDataPrompt
 }
 
@@ -499,8 +502,8 @@ export function parseTableEditTag(piece, mesIndex = -1, ignoreCheck = false) {
  * 直接通过编辑指令字符串执行操作
  * @param {string[]} matches 编辑指令字符串
  */
-export function executeTableEditActions(matches, referencePiece) {
-    const { piece: currentPiece } = USER.getChatPiece();
+export function executeTableEditActions(matches, referencePiece, targetSheets) {
+    const currentPiece = targetSheets ? referencePiece : USER.getChatPiece()?.piece;
     if (!currentPiece || (referencePiece && currentPiece !== referencePiece)) {
         EDITOR.warning('聊天已变化，表格指令未执行。');
         return false;
@@ -513,7 +516,7 @@ export function executeTableEditActions(matches, referencePiece) {
     }
 
     // 核心修复：不再信任传入的 referencePiece.hash_sheets，而是直接从 BASE 获取当前激活的、唯一的 Sheet 实例。
-    const sheets = BASE.getChatSheets().filter(sheet => sheet.enable)
+    const sheets = (targetSheets ?? BASE.getChatSheets()).filter(sheet => sheet.enable)
     if (!sheets || sheets.length === 0) {
         console.error("executeTableEditActions: 未找到任何启用的表格实例，操作中止。");
         return false;
@@ -897,6 +900,8 @@ function resolveTableMacros(text) {
  */
 async function onChatChanged() {
     try {
+        const floorInput = document.getElementById('step_by_step_floor');
+        if (floorInput) floorInput.value = '';
         // 更新表格视图
         updateSheetsView();
 
