@@ -1,6 +1,6 @@
 // absoluteRefresh.js
 import { BASE, DERIVED, EDITOR, SYSTEM, USER } from '../../core/manager.js';
-import {  convertOldTablesToNewSheets, executeTableEditActions, getTableEditTag } from "../../index.js";
+import { convertOldTablesToNewSheets, executeTableEditActions, getTableEditTag, initTableData } from "../../index.js";
 import JSON5 from '../../utils/json5.min.mjs'
 import { updateSystemMessageTableStatus } from "../renderer/tablePushToChat.js";
 import { TableTwoStepSummary } from "./separateTableUpdate.js";
@@ -10,7 +10,7 @@ import { Form } from '../../components/formManager.js';
 import { refreshRebuildTemplate } from "../settings/userExtensionSetting.js"
 import { safeParse } from '../../utils/stringUtil.js';
 import { escapeHtml } from '../../utils/escapeHtml.js';
-import { captureTableContext, sameTableContext, validateRebuiltTables, requestScopedTableFill } from '../../utils/tableSafety.js';
+import { captureTableContext, sameTableContext, validateRebuiltTables, requestScopedTableFill, stripTableEditBlocks } from '../../utils/tableSafety.js';
 
 // 在解析响应后添加验证
 function validateActions(actions) {
@@ -601,7 +601,7 @@ async function getRecentChatHistory(chat, chatStairs, ignoreUserSent = false, to
     // 从最新记录开始逆序遍历
     for (let i = filteredChat.length - 1; i >= 0; i--) {
         // 格式化消息并清理标签
-        const currentStr = `${filteredChat[i].name}: ${stripTableEditBlocks(filteredChat[i].mes)}`;
+        const currentStr = `${filteredChat[i].name}: ${stripTableEditBlocks(filteredChat[i].mes, true).trim()}`;
 
         // 计算Token
         const tokens = await estimateTokenCount(currentStr);
@@ -828,10 +828,6 @@ export async function importRebuildTemplate() {
     input.click();
 }
 
-function stripTableEditBlocks(text) {
-    return String(text ?? '').replace(/<tableEdit\b[^>]*>[\s\S]*?(?:<\/tableEdit\s*>|$)/gi, '').trim();
-}
-
 /** 手动触发一次分步填表。 */
 export async function triggerStepByStepNow() {
     const input = document.getElementById('step_by_step_floor');
@@ -844,16 +840,14 @@ export async function triggerStepByStepNow() {
 }
 
 export async function executeIncrementalUpdateFromSummary({
-    chat, floor, target, sheets, savedTables, visibleHistory, originTableText, finalPrompt, useMainAPI, isSilentMode, canApply,
+    chat, floor, target, sheets, savedTables, visibleHistory, originTableText, useMainAPI, isSilentMode, canApply,
 }) {
-    if (!SYSTEM.lazy('executeIncrementalUpdate', 1000)) return '';
-
     try {
         const separateReadContextLayers = Number($('#separateReadContextLayers').val());
         const contextChats = visibleHistory.length && separateReadContextLayers > 0
             ? await getRecentChatHistory(visibleHistory, separateReadContextLayers, true)
             : '';
-        const summaryChats = stripTableEditBlocks(target.mes);
+        const summaryChats = stripTableEditBlocks(target.mes, true).trim();
         if (!summaryChats) {
             EDITOR.warning('本楼没有可用于填表的正文。');
             return 'error';
@@ -903,13 +897,17 @@ export async function executeIncrementalUpdateFromSummary({
             return 'error';
         }
 
+        const placeholder = /(?<!\\)\$([0-4])/g;
+        const includesTable = promptMessages.some(msg =>
+            typeof msg?.content === 'string' && [...msg.content.matchAll(placeholder)].some(match => match[1] === '0'));
+        const finalPrompt = initTableData(undefined, false, includesTable ? '表格数据已在本次请求中提供。' : originTableText);
         const parts = [originTableText, contextChats, summaryChats, finalPrompt, lorebookContent];
 
         // 完整处理消息数组，替换每个消息中的占位符
         const processedMessages = promptMessages.map(msg => ({
             ...msg,
-            content: typeof msg.content === 'string'
-                ? msg.content.replace(/(?<!\\)\$([0-4])/g, (_, index) => parts[index])
+            content: typeof msg?.content === 'string'
+                ? msg.content.replace(placeholder, (_, index) => parts[index])
                 : '',
         }));
 

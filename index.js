@@ -10,7 +10,7 @@ import { initRefreshTypeSelector } from './scripts/runtime/absoluteRefresh.js';
 import {refreshTempView, updateTableContainerPosition} from "./scripts/editor/tableTemplateEditView.js";
 import { functionToBeRegistered } from "./services/debugs.js";
 import { parseLooseDict, replaceUserTag } from "./utils/stringUtil.js";
-import { consumeTableFillMarker } from "./utils/tableSafety.js";
+import { consumeTableFillMarker, stripTableEditHistory } from "./utils/tableSafety.js";
 import {executeTranslation} from "./services/translate.js";
 import applicationFunctionManager from "./services/appFuncManager.js"
 import {SheetBase} from "./core/table/base.js";
@@ -20,7 +20,7 @@ import { initExternalDataAdapter } from './external-data-adapter.js';
 
 console.log("______________________记忆插件：开始加载______________________")
 
-const VERSION = '2.2.22'
+const VERSION = '2.2.23'
 
 const editErrorInfo = {
     forgotCommentTag: false,
@@ -716,6 +716,7 @@ function getMesRole() {
 async function onChatCompletionPromptReady(eventData) {
     try {
         if (consumeTableFillMarker(eventData.chat)) return;
+        if (USER.tableBaseSetting.isExtensionAble !== false) stripTableEditHistory(eventData.chat);
         // 优先处理分步填表模式
         if (USER.tableBaseSetting.step_by_step === true) {
             // 仅当插件和AI读表功能开启,注入模式不是关闭注入时才注入
@@ -853,7 +854,7 @@ async function onMessageEdited(this_edit_mes_id) {
 async function onMessageReceived(chat_id) {
     if (USER.tableBaseSetting.isExtensionAble === false) return
     if (USER.tableBaseSetting.step_by_step === true && USER.getContext().chat.length > 2) {
-        TableTwoStepSummary("auto");  // 请勿使用await，否则会导致主进程阻塞引起的连锁bug
+        TableTwoStepSummary("auto", chat_id);  // 不阻塞酒馆的消息接收事件
     } else {
         if (USER.tableBaseSetting.isAiWriteTable === false) return
         const chat = USER.getContext().chat[chat_id];

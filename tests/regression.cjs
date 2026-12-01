@@ -288,3 +288,118 @@ test('a scoped fill bypasses prompt-ready table injection while ordinary chat ke
     });
     assert.equal(response, 'model response');
 });
+
+test('ordinary requests strip completed inline edits from assistant history only', async () => {
+    const setting = { isExtensionAble: true, isAiReadTable: true, step_by_step: true, injection_mode: 'deep_system', deep: 0 };
+    const ctx = promptInjectionContext(setting);
+    const edit = '<TableEdit><!-- insertRow(0,{"0":"PRIVATE-ROW"}) --></TableEdit>';
+    const toolCalls = [{ id: 'tool-1' }];
+    const image = { type: 'image_url', image_url: { url: 'https://example.test/image' } };
+    const saved = [
+        { role: 'system', content: `Instructions ${edit}` },
+        { role: 'user', content: edit },
+        { role: 'assistant', content: `Story\n${edit}` },
+        { role: 'assistant', content: [{ type: 'text', text: edit }, image] },
+        { role: 'assistant', content: edit },
+        { role: 'assistant', content: edit, tool_calls: toolCalls },
+        { role: 'assistant', content: 'Continuation <tableEdit>' },
+    ];
+    const original = plain(saved);
+    const event = { chat: [...saved] };
+    await ctx.inject(event);
+    assert.deepEqual(plain(event.chat.slice(0, -1)), [
+        ...original.slice(0, 2),
+        { role: 'assistant', content: 'Story\n' },
+        { role: 'assistant', content: [image] },
+        { role: 'assistant', content: '', tool_calls: toolCalls },
+        original.at(-1),
+    ]);
+    assert.match(event.chat.at(-1).content, /PRIVATE-ROW/);
+    assert.deepEqual(saved, original);
+    setting.isExtensionAble = false;
+    const disabled = { chat: [...saved] };
+    await ctx.inject(disabled);
+    assert.deepEqual(disabled.chat, original);
+});
+
+test('standalone prompt keeps the rules and sends the table once with $0 and $3', async () => {
+    const refresh = read('scripts/runtime/absoluteRefresh.js');
+    const execute = refresh.slice(refresh.indexOf('export async function executeIncrementalUpdateFromSummary(')).replace(/^export /gm, '');
+    const safeguards = read('utils/tableSafety.js').replace(/^export /gm, '');
+    const requests = [];
+    const baseSetting = {};
+    const ctx = {
+        USER: { tableBaseSetting: baseSetting },
+        $: () => ({ val: () => 0 }), JSON5: JSON, console: quiet,
+        estimateTokenCount: () => 0,
+        initTableData: (_event, _writeOnly, table) => `RULES\n${table}`,
+        EDITOR: { info() {}, error: message => assert.fail(message) },
+        handleCustomAPIRequest: async messages => { requests.push(plain(messages)); return 'suspended'; },
+    };
+    vm.createContext(ctx);
+    vm.runInContext(`'use strict'; ${safeguards}\n${execute}\nthis.fill = executeIncrementalUpdateFromSummary;`, ctx);
+    const params = {
+        target: { mes: 'Target <tableEdit><!-- old instructions -->' }, visibleHistory: [],
+        originTableText: 'ONE TABLE', useMainAPI: false, canApply: () => true,
+    };
+    for (const content of ['$0\n$2\n$3', '\\$0\n$2\n$3']) {
+        baseSetting.step_by_step_user_prompt = JSON.stringify([{ role: 'user', content }]);
+        assert.equal(await ctx.fill(params), 'suspended');
+    }
+    assert.equal(requests[0][0].content, 'ONE TABLE\nTarget\nRULES\n表格数据已在本次请求中提供。');
+    assert.equal(requests[1][0].content, '\\$0\nTarget\nRULES\nONE TABLE');
+});
+
+test('automatic fills queue the actual received floors and reuse the newly saved table', async () => {
+    const scheduler = read('scripts/runtime/separateTableUpdate.js').replace(/^import .*$/gm, '').replace(/^export /gm, '');
+    const receiver = cut(js, 'async function onMessageReceived(', '/**\n * 解析字符串中');
+    const safeguards = read('utils/tableSafety.js').replace(/^export /gm, '');
+    const reply = mes => ({ is_user: false, mes, swipe_id: 0 });
+    const chat = [reply('opening'), reply('previous'), reply('first')];
+    chat[1].hash_sheets = { inventory: [['old']] };
+    const requests = [];
+    let releaseFirst;
+    const firstResponse = new Promise(resolve => { releaseFirst = resolve; });
+    let firstRequested;
+    const firstStarted = new Promise(resolve => { firstRequested = resolve; });
+    let finished;
+    const done = new Promise(resolve => { finished = resolve; });
+    const ctx = {
+        USER: { tableBaseSetting: { isExtensionAble: true, step_by_step: true, confirm_before_execution: false },
+            getContext: () => ({ chat }), getChatPiece: () => ({ piece: chat.at(-1) }) },
+        BASE: { sheetsData: { context: [{ uid: 'inventory' }] }, Sheet: class {
+            constructor(uid) { this.uid = uid; }
+            markPositionCacheDirty() {}
+        }, getLastSheetsPiece: floor => ({ piece: chat[floor] }) },
+        getTablePromptFromSheets: sheets => sheets[0].hashSheet.flat().join(', '),
+        async executeIncrementalUpdateFromSummary({ floor, target, originTableText, canApply }) {
+            requests.push({ floor, body: target.mes, originTableText });
+            if (floor === 2) {
+                firstRequested();
+                await firstResponse;
+            }
+            assert.equal(canApply(), true);
+            target.hash_sheets = { inventory: [[`${originTableText}, ${target.mes}`]] };
+            return 'success';
+        },
+        EDITOR: { error: message => assert.fail(message) },
+        reloadCurrentChat: finished, updateSheetsView() {},
+    };
+    vm.createContext(ctx);
+    vm.runInContext(`'use strict'; ${safeguards}\n${scheduler}\n${receiver}\nthis.receive = onMessageReceived;`, ctx);
+    await ctx.receive(2);
+    await firstStarted;
+    chat.push({ ...reply('hidden'), is_system: true }, reply('second'));
+    await ctx.receive(3);
+    await ctx.receive(4);
+    await ctx.receive(4);
+    assert.equal(requests.length, 1);
+    releaseFirst();
+    await done;
+    await ctx.receive(4);
+    assert.deepEqual(requests, [
+        { floor: 2, body: 'first', originTableText: 'old' },
+        { floor: 4, body: 'second', originTableText: 'old, first' },
+    ]);
+    assert.deepEqual(chat[4].hash_sheets, { inventory: [['old, first, second']] });
+});

@@ -11,6 +11,38 @@ export function sameTableContext(snapshot, chat, piece) {
         && JSON.stringify(piece.hash_sheets ?? null) === snapshot.hashes;
 }
 
+export function stripTableEditBlocks(text, includeUnclosed = false) {
+    const pattern = includeUnclosed
+        ? /<tableEdit\b[^>]*>[\s\S]*?(?:<\/tableEdit\s*>|$)/gi
+        : /<tableEdit\b[^>]*>[\s\S]*?<\/tableEdit\s*>/gi;
+    return String(text ?? '').replace(pattern, '');
+}
+
+// 只清理发送给模型的副本，保留聊天存档里补表、回滚所需的指令。
+export function stripTableEditHistory(messages) {
+    if (!Array.isArray(messages)) return;
+    for (let index = messages.length - 1; index >= 0; index--) {
+        const message = messages[index];
+        if (message?.role !== 'assistant') continue;
+        if (typeof message.content === 'string') {
+            const content = stripTableEditBlocks(message.content);
+            if (content === message.content) continue;
+            if (!content.trim() && !message.tool_calls?.length && !message.function_call) messages.splice(index, 1);
+            else messages[index] = { ...message, content };
+        } else if (Array.isArray(message.content)) {
+            const content = message.content.flatMap(part => {
+                if (part?.type !== 'text' || typeof part.text !== 'string') return [part];
+                const text = stripTableEditBlocks(part.text);
+                if (text === part.text) return [part];
+                return text.trim() ? [{ ...part, text }] : [];
+            });
+            if (content.length === message.content.length && content.every((part, index) => part === message.content[index])) continue;
+            if (!content.length && !message.tool_calls?.length && !message.function_call) messages.splice(index, 1);
+            else messages[index] = { ...message, content };
+        }
+    }
+}
+
 const tableFillMarkers = new Set();
 
 // 主 API 会重新组装消息数组，使用临时标记识别这次已有独立表格上下文的请求。
