@@ -414,7 +414,7 @@ const recordingSheet = (name, columns, rows) => ({ name, getHeader: () => column
 const edit = (tableIndex, rowIndex, data) => ({ type: 'update', action: { tableIndex, rowIndex, data } });
 const add = (tableIndex, data) => ({ type: 'insert', action: { tableIndex, data } });
 
-test('recording limits check the final cell, preserve other fields and accept shorter evidence', () => {
+test('recording limits treat length as a soft cap, preserve other fields and accept shorter evidence', () => {
     const ctx = parserContext();
     const people = recordingSheet('角色表', ['角色名', '性格描述', '心理状态', '其他重要信息'], [['甲', '稳重', '紧张', '随身地图'], ['乙', '冷静', '休息', '随身钥匙']]);
     const schedule = recordingSheet('日程表', ['事项', '角色及参与者', '计划日期与时间段', '详细描述'], [['交接', '乙', '2026-12-01', '携带钥匙']]);
@@ -422,7 +422,10 @@ test('recording limits check the final cell, preserve other fields and accept sh
     const sheets = [people, schedule, logs];
     for (const [table, column, limit] of [[0, 2, 60], [0, 3, 80], [1, 3, 80], [2, 1, 100]]) {
         assert.doesNotThrow(() => ctx.prepare([edit(table, 0, { [column]: '甲'.repeat(limit) })], sheets));
-        assert.throws(() => ctx.prepare([edit(table, 0, { [column]: '甲'.repeat(limit + 1) })], sheets), /上限/);
+        const over = '甲'.repeat(limit + 1);
+        const prepared = ctx.prepare([edit(table, 0, { [column]: over })], sheets);
+        assert.equal(prepared.length, 1);
+        assert.equal(prepared[0].action.data[column], over);
     }
     assert.deepEqual(plain(ctx.prepare([
         edit(0, 0, { 2: '甲'.repeat(70), 1: '稳重' }), edit(0, 0, { 2: '放松' }),

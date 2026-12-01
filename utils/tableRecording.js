@@ -17,7 +17,7 @@ const limitsFor = columns => fieldRules.filter(([field, anchor]) => has(columns,
 
 export function getTableRecordingInstructions(columns, rebuilding = false) {
     const rules = limitsFor(columns).map(([field, , length, maximum, duty]) =>
-        `${field} ${length}字，最多${maximum}字。${duty}`);
+        `${field} ${length}字，尽量不超过${maximum}字。${duty}`);
     if (rules.length) rules.push('篇幅以更新后单格全文为准，依据不足可低于目标，不凑字数、不累加失效内容。');
     if (scheduleTable(columns)) rules.push('用最新剧情时空核对所有未结束事项，包含相关角色缺席的事项。确定的到期和时段重叠由插件复查；仅记有依据的进展、结果和通行条件，时间不明时保留不确定性，勿擅自完成或改约。');
     if (logTable(columns)) rules.push(`保留旧日志，${rebuilding ? '补录此前缺失的事件' : '有实际进展时本轮最多增一条'}，剧情编号从现有最大值顺增。只有有依据的补充或纠正才改最新一条的描述、类型或关联事项。`);
@@ -47,7 +47,7 @@ function checkFields(table, row, before, index) {
         const column = columns.indexOf(field);
         if (row[column] !== before?.[column]) {
             const length = [...String(row[column] ?? '')].filter(character => !/\s/u.test(character)).length;
-            if (length > max) throw new Error(`「${sheet.name}」第 ${index + 1} 行「${field}」${length} 字，上限 ${max} 字`);
+            if (length > max) console.warn(`「${sheet.name}」第 ${index + 1} 行「${field}」${length} 字，超过建议上限 ${max} 字，仍将写入`);
         }
         const content = matchText(row[column]);
         // 短状态和占位词在不同字段中可能都合理，只拦截整段重复。
