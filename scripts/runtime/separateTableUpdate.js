@@ -137,6 +137,9 @@ async function fillTables(fill) {
     }
 
     const priorChat = chat.slice(0, floor);
+    const userFloor = priorChat.findLastIndex(message => message?.is_user === true);
+    const userMessage = priorChat[userFloor];
+    const userSnapshot = userMessage && userMessage.is_system !== true ? captureTableContext(chat, userMessage) : null;
     const priorFloor = priorChat.findLastIndex(message => isVisibleReply(message) && (message.hash_sheets || message.dataTable));
     const priorPiece = priorFloor < 0 ? null : BASE.getLastSheetsPiece(priorFloor, 0, false).piece;
     const baseSnapshot = captureTableContext(chat, priorPiece);
@@ -158,9 +161,11 @@ async function fillTables(fill) {
     const originTableText = getTablePromptFromSheets(sheets, false, false, [...visibleHistory, target]);
     return executeIncrementalUpdateFromSummary({
         chat, floor, target, sheets, savedTables, visibleHistory, originTableText,
+        userText: userSnapshot?.message,
         useMainAPI: USER.tableBaseSetting.step_by_step_use_main_api ?? true,
         isSilentMode: confirmResult === 'dont_remind_active',
         canApply: () => stillSelected() && BASE.sheetsData.context === savedTables &&
+            (!userSnapshot || (chat[userFloor] === userMessage && userMessage.is_system !== true && sameTableContext(userSnapshot, chat, userMessage))) &&
             (!baseSnapshot || (chat[priorFloor] === priorPiece && isVisibleReply(priorPiece) &&
                 sameTableContext(baseSnapshot, chat, priorPiece))),
     });

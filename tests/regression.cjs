@@ -14,6 +14,8 @@ const cut = (source, start, end) => {
 };
 const quiet = { log() {}, warn() {}, error() {} };
 const js = read('index.js'), strings = read('utils/stringUtil.js');
+const recordingSource = [read('utils/scheduleChecks.js'), read('utils/tableRecording.js')]
+    .join('\n').replace(/^import .*$/gm, '').replace(/^export /gm, '');
 function parserContext(extra = {}) {
     const parser = cut(js, 'function parseArgs(', '/**\n * 清除表格中的所有空行').replace('export function countTableEditActions', 'function countTableEditActions');
     const params = cut(js, 'function formatParams(', '/**\n * 执行回复中得编辑标签');
@@ -21,7 +23,7 @@ function parserContext(extra = {}) {
     const tag = cut(js, 'export function getTableEditTag(', '/**\n * 消息编辑时触发').replace('export function', 'function');
     const ctx = { console: quiet, ...extra };
     vm.createContext(ctx);
-    vm.runInContext(`'use strict';\n${loose}\n${parser}\n${params}\n${tag}\nthis.parse = text => {const {matches} = getTableEditTag(text); return {matches, actions: handleTableEditTag(matches).map(a => ({...a, action: classifyParams(formatParams(a.param))}))}}; this.validate = validateTableEditActions;`, ctx);
+    vm.runInContext(`'use strict';\n${recordingSource}\n${loose}\n${parser}\n${params}\n${tag}\nthis.parse = text => {const {matches} = getTableEditTag(text); return {matches, actions: handleTableEditTag(matches).map(a => ({...a, action: classifyParams(formatParams(a.param))}))}}; this.validate = validateTableEditActions; this.prepare = prepareRecordingActions; this.rebuild = applyRebuildRecordingRules;`, ctx);
     return ctx;
 }
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -249,7 +251,7 @@ function promptInjectionContext(setting) {
     const ctx = { USER: { tableBaseSetting: setting }, BASE: { getReferencePiece: () => ({ hash_sheets: {} }), hashSheetsToSheets: () => [sheet] },
         EDITOR: { error: (...x) => { throw new Error(x.join(' ')); } }, replaceUserTag: x => x, getMesRole: () => 'system', updateSheetsView() {}, console: quiet };
     vm.createContext(ctx);
-    vm.runInContext(`'use strict'; ${safeguards}\n${promptFns}\n${injectFn}\nthis.inject = onChatCompletionPromptReady; this.sendScoped = requestScopedTableFill;`, ctx);
+    vm.runInContext(`'use strict'; ${safeguards}\n${recordingSource}\n${promptFns}\n${injectFn}\nthis.inject = onChatCompletionPromptReady; this.sendScoped = requestScopedTableFill;`, ctx);
     return ctx;
 }
 
@@ -337,7 +339,7 @@ test('standalone prompt keeps the rules and sends the table once with $0 and $3'
         handleCustomAPIRequest: async messages => { requests.push(plain(messages)); return 'suspended'; },
     };
     vm.createContext(ctx);
-    vm.runInContext(`'use strict'; ${safeguards}\n${execute}\nthis.fill = executeIncrementalUpdateFromSummary;`, ctx);
+    vm.runInContext(`'use strict'; ${safeguards}\n${recordingSource}\n${execute}\nthis.fill = executeIncrementalUpdateFromSummary;`, ctx);
     const params = {
         target: { mes: 'Target <tableEdit><!-- old instructions -->' }, visibleHistory: [],
         originTableText: 'ONE TABLE', useMainAPI: false, canApply: () => true,
@@ -348,6 +350,10 @@ test('standalone prompt keeps the rules and sends the table once with $0 and $3'
     }
     assert.equal(requests[0][0].content, 'ONE TABLE\nTarget\nRULES\n表格数据已在本次请求中提供。');
     assert.equal(requests[1][0].content, '\\$0\nTarget\nRULES\nONE TABLE');
+    baseSetting.step_by_step_user_prompt = JSON.stringify([{ role: 'user', content: '$0\n$2' }]);
+    assert.equal(await ctx.fill({ ...params, userText: 'Move the meeting to Sunday.' }), 'suspended');
+    assert.match(requests[2][0].content, /无变化时/);
+    assert.equal(requests[2][1].content, 'ONE TABLE\n本轮用户消息：\nMove the meeting to Sunday.\n\n本楼 AI 回复：\nTarget');
 });
 
 test('automatic fills queue the actual received floors and reuse the newly saved table', async () => {
@@ -355,7 +361,7 @@ test('automatic fills queue the actual received floors and reuse the newly saved
     const receiver = cut(js, 'async function onMessageReceived(', '/**\n * 解析字符串中');
     const safeguards = read('utils/tableSafety.js').replace(/^export /gm, '');
     const reply = mes => ({ is_user: false, mes, swipe_id: 0 });
-    const chat = [reply('opening'), reply('previous'), reply('first')];
+    const chat = [reply('opening'), reply('previous'), { is_user: true, mes: 'first user turn' }, reply('first')];
     chat[1].hash_sheets = { inventory: [['old']] };
     const requests = [];
     let releaseFirst;
@@ -372,9 +378,9 @@ test('automatic fills queue the actual received floors and reuse the newly saved
             markPositionCacheDirty() {}
         }, getLastSheetsPiece: floor => ({ piece: chat[floor] }) },
         getTablePromptFromSheets: sheets => sheets[0].hashSheet.flat().join(', '),
-        async executeIncrementalUpdateFromSummary({ floor, target, originTableText, canApply }) {
-            requests.push({ floor, body: target.mes, originTableText });
-            if (floor === 2) {
+        async executeIncrementalUpdateFromSummary({ floor, target, originTableText, userText, canApply }) {
+            requests.push({ floor, body: target.mes, originTableText, userText });
+            if (floor === 3) {
                 firstRequested();
                 await firstResponse;
             }
@@ -387,19 +393,85 @@ test('automatic fills queue the actual received floors and reuse the newly saved
     };
     vm.createContext(ctx);
     vm.runInContext(`'use strict'; ${safeguards}\n${scheduler}\n${receiver}\nthis.receive = onMessageReceived;`, ctx);
-    await ctx.receive(2);
-    await firstStarted;
-    chat.push({ ...reply('hidden'), is_system: true }, reply('second'));
     await ctx.receive(3);
+    await firstStarted;
+    chat.push({ is_user: true, is_system: true, mes: 'hidden user turn' }, reply('second'));
     await ctx.receive(4);
-    await ctx.receive(4);
+    await ctx.receive(5);
+    await ctx.receive(5);
     assert.equal(requests.length, 1);
     releaseFirst();
     await done;
-    await ctx.receive(4);
+    await ctx.receive(5);
     assert.deepEqual(requests, [
-        { floor: 2, body: 'first', originTableText: 'old' },
-        { floor: 4, body: 'second', originTableText: 'old, first' },
+        { floor: 3, body: 'first', originTableText: 'old', userText: 'first user turn' },
+        { floor: 5, body: 'second', originTableText: 'old, first', userText: undefined },
     ]);
-    assert.deepEqual(chat[4].hash_sheets, { inventory: [['old, first, second']] });
+    assert.deepEqual(chat[5].hash_sheets, { inventory: [['old, first, second']] });
+});
+
+const recordingSheet = (name, columns, rows) => ({ name, getHeader: () => columns, getContent: () => rows });
+const edit = (tableIndex, rowIndex, data) => ({ type: 'update', action: { tableIndex, rowIndex, data } });
+const add = (tableIndex, data) => ({ type: 'insert', action: { tableIndex, data } });
+
+test('recording limits check the final cell, preserve other fields and accept shorter evidence', () => {
+    const ctx = parserContext();
+    const people = recordingSheet('角色表', ['角色名', '性格描述', '心理状态', '其他重要信息'], [['甲', '稳重', '紧张', '随身地图'], ['乙', '冷静', '休息', '随身钥匙']]);
+    const schedule = recordingSheet('日程表', ['事项', '角色及参与者', '计划日期与时间段', '详细描述'], [['交接', '乙', '2026-12-01', '携带钥匙']]);
+    const logs = recordingSheet('剧情日志', ['剧情编号', '事件描述', '事件类型'], [['1', '甲通过门岗', '日常推进']]);
+    const sheets = [people, schedule, logs];
+    for (const [table, column, limit] of [[0, 2, 60], [0, 3, 80], [1, 3, 80], [2, 1, 100]]) {
+        assert.doesNotThrow(() => ctx.prepare([edit(table, 0, { [column]: '甲'.repeat(limit) })], sheets));
+        assert.throws(() => ctx.prepare([edit(table, 0, { [column]: '甲'.repeat(limit + 1) })], sheets), /上限/);
+    }
+    assert.deepEqual(plain(ctx.prepare([
+        edit(0, 0, { 2: '甲'.repeat(70), 1: '稳重' }), edit(0, 0, { 2: '放松' }),
+    ], sheets)), [edit(0, 0, { 2: '放松' })]);
+    assert.deepEqual(people.getContent(), [['甲', '稳重', '紧张', '随身地图'], ['乙', '冷静', '休息', '随身钥匙']]);
+    assert.throws(() => ctx.prepare([add(0, { 0: ' 甲 ' })], sheets), /重复记录/);
+    const repeated = '只在看到屋内情况后才开口';
+    assert.throws(() => ctx.prepare([edit(0, 0, { 1: repeated, 3: repeated })], sheets), /内容重复/);
+});
+
+test('automatic edits protect old logs and only accept a single valid new entry', () => {
+    const ctx = parserContext();
+    const columns = ['事件类型', '剧情编号', '事件描述', '关联事项'];
+    const rows = [['日常推进', '1', '甲进门', '无'], ['日常推进', '2', '甲问候', '无']];
+    const logs = recordingSheet('剧情日志', columns, rows);
+    const valid = add(0, { 0: '日常推进', 1: '3', 2: '甲交付钥匙' });
+    assert.deepEqual(plain(ctx.prepare([edit(0, 1, { 3: '交接' }), valid], [logs])), [edit(0, 1, { 3: '交接' }), valid]);
+    assert.throws(() => ctx.prepare([edit(0, 0, { 2: '重写旧剧情' })], [logs]), /最新一条/);
+    assert.throws(() => ctx.prepare([edit(0, 1, { 1: '甲' })], [logs]), /最新一条/);
+    assert.throws(() => ctx.prepare([add(0, { 0: '日常推进', 1: '2', 2: '重复编号' })], [logs]), /应为 3/);
+    assert.throws(() => ctx.prepare([valid, add(0, { 0: '日常推进', 1: '4', 2: '另一事件' })], [logs]), /最多新增一条/);
+    assert.throws(() => ctx.prepare([add(0, { 0: '日常推进', 1: '3', 2: '甲问候' })], [logs]), /重复记录/);
+    assert.throws(() => ctx.rebuild([{ sheet: logs, columns, content: rows.slice(1) }], [logs]), /保留已有剧情日志/);
+    assert.doesNotThrow(() => ctx.rebuild([{ sheet: logs, columns, content: [...rows, ['日常推进', '3', '补录事件', '无']] }], [logs]));
+});
+
+test('schedule checks use the new story clock, compare all rows and preserve factual notes', () => {
+    const ctx = parserContext();
+    const clock = recordingSheet('时空表', ['日期', '时间', '地点（当前描写）'], [['2026-12-05 星期六', '13:00', '庭院']]);
+    const columns = ['事项', '角色及参与者', '计划日期与时间段', '截止时间', '当前状态', '当前进展或待处理事项'];
+    const rows = [
+        ['还钥匙', '缺席角色', '2026-12-06 14:00-15:00', '无', '未开始', '带钥匙'],
+        ['核库存', '另一缺席角色', '2026-12-06 14:30-15:30', '无', '待确认', '等回应'],
+        ['通话', '丙', '2026-12-06 星期日（时段待定）', '无', '未开始', ''],
+        ['已取消会面', '丁', '2026-12-06 14:00-15:00', '无', '已取消', '保持取消'],
+    ];
+    const schedule = recordingSheet('日程表', columns, rows);
+    const advance = edit(0, 0, { 0: '2026-12-06 星期日', 1: '13:00' });
+    const planned = plain(ctx.prepare([advance], [clock, schedule]));
+    assert.equal(planned.length, 4);
+    assert.match(planned[1].action.data[5], /^带钥匙\n【日程检查】.*时间与「核库存」冲突.*可能与「通话」冲突/);
+    assert.equal(planned[1].action.data[4], '今日待履行');
+    assert.equal(planned[2].action.data[4], undefined);
+    assert.match(planned[3].action.data[5], /可能与/);
+    for (const action of planned.slice(1)) Object.assign(rows[action.action.rowIndex], action.action.data);
+    const late = plain(ctx.prepare([edit(0, 0, { 0: '2026-12-06', 1: '16:00' })], [clock, schedule]));
+    assert.equal(late[1].action.data[4], '已过期未确认');
+    assert.equal(late[1].action.data[5], '带钥匙');
+    assert.match(late[2].action.data[5], /结果待确认/);
+    assert.doesNotMatch(late[2].action.data[5], /冲突/);
+    assert.equal(late.some(item => item.action.tableIndex === 1 && item.action.rowIndex === 3), false);
 });

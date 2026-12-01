@@ -11,6 +11,7 @@ import {refreshTempView, updateTableContainerPosition} from "./scripts/editor/ta
 import { functionToBeRegistered } from "./services/debugs.js";
 import { parseLooseDict, replaceUserTag } from "./utils/stringUtil.js";
 import { consumeTableFillMarker, stripTableEditHistory } from "./utils/tableSafety.js";
+import { clarifyRecordingTemplate, getTableRecordingInstructions, prepareRecordingActions, tableRecordingInstructions } from './utils/tableRecording.js';
 import {executeTranslation} from "./services/translate.js";
 import applicationFunctionManager from "./services/appFuncManager.js"
 import {SheetBase} from "./core/table/base.js";
@@ -20,7 +21,7 @@ import { initExternalDataAdapter } from './external-data-adapter.js';
 
 console.log("______________________记忆插件：开始加载______________________")
 
-const VERSION = '2.2.23'
+const VERSION = '2.2.24'
 
 const editErrorInfo = {
     forgotCommentTag: false,
@@ -177,7 +178,8 @@ export function findNextChatWhitTableData(startIndex, isIncludeStartIndex = fals
  * @returns 生成的完整提示词
  */
 export function initTableData(eventData, writeOnly = false, tablePrompt = getTablePrompt(eventData, false, writeOnly)) {
-    const allPrompt = USER.tableBaseSetting.message_template.replace('{{tableData}}', () => tablePrompt)
+    const template = clarifyRecordingTemplate(USER.tableBaseSetting.message_template);
+    const allPrompt = template.replace('{{tableData}}', () => tablePrompt) + '\n\n' + tableRecordingInstructions;
     const promptContent = replaceUserTag(allPrompt)  //替换所有的<user>标签
     return writeOnly ? promptContent + '\n当前已关闭 AI 读表，只提供表头和填写规则，不提供已有数据行。不要猜测已有行或行号；无法确定操作时输出空的 tableEdit 标签。' : promptContent;
 }
@@ -208,7 +210,11 @@ export function getTablePromptFromSheets(sheets, isPureData = false, writeOnly =
         .filter(({ sheet }) => sheet.sendToContext !== false);
     const customParts = writeOnly ? ['title', 'node', 'headers', 'editRules'] :
         isPureData ? ['title', 'headers', 'rows'] : ['title', 'node', 'headers', 'rows', 'editRules'];
-    const sheetDataPrompt = visibleSheets.map(({ sheet, index }) => sheet.getTableText(index, customParts, chat)).join('\n')
+    const sheetDataPrompt = visibleSheets.map(({ sheet, index }) => {
+        const text = sheet.getTableText(index, customParts, chat);
+        const rules = text && !isPureData ? getTableRecordingInstructions(sheet.getHeader?.() ?? []) : '';
+        return rules ? `${text}\n【字段记录规则】\n${rules}\n` : text;
+    }).join('\n');
     return sheetDataPrompt
 }
 
@@ -418,6 +424,12 @@ function validateTableEditActions(actions, sheets) {
 }
 
 function applyTableEditActions(actions, sheets, piece) {
+    try {
+        actions = prepareRecordingActions(actions, sheets);
+    } catch (error) {
+        EDITOR.warning(`表格指令未执行：${error.message}`);
+        return false;
+    }
     const beforeHashes = piece.hash_sheets === undefined ? undefined : JSON.parse(JSON.stringify(piece.hash_sheets));
     let backups;
     try {
@@ -850,17 +862,19 @@ async function onMessageEdited(this_edit_mes_id) {
 /**
  * 消息接收时触发
  * @param {number} chat_id 此消息的ID
+ * @param {string} generationType 酒馆传出的生成类型
  */
-async function onMessageReceived(chat_id) {
+async function onMessageReceived(chat_id, generationType) {
     if (USER.tableBaseSetting.isExtensionAble === false) return
-    if (USER.tableBaseSetting.step_by_step === true && USER.getContext().chat.length > 2) {
+    const chat = USER.getContext().chat[chat_id];
+    if (chat?.is_user !== false || chat.is_system === true) return;
+    if (USER.tableBaseSetting.step_by_step === true && generationType !== 'first_message' && Number(chat_id) > 0) {
         TableTwoStepSummary("auto", chat_id);  // 不阻塞酒馆的消息接收事件
     } else {
         if (USER.tableBaseSetting.isAiWriteTable === false) return
-        const chat = USER.getContext().chat[chat_id];
         console.log("收到消息", chat_id)
         try {
-            handleEditStrInMessage(chat)
+            handleEditStrInMessage(chat, Number(chat_id))
         } catch (error) {
             EDITOR.error("记忆插件：表格自动更改失败\n原因：", error.message, error)
         }

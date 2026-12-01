@@ -11,6 +11,7 @@ import { refreshRebuildTemplate } from "../settings/userExtensionSetting.js"
 import { safeParse } from '../../utils/stringUtil.js';
 import { escapeHtml } from '../../utils/escapeHtml.js';
 import { captureTableContext, sameTableContext, validateRebuiltTables, requestScopedTableFill, stripTableEditBlocks } from '../../utils/tableSafety.js';
+import { applyRebuildRecordingRules, getTableRecordingInstructions, tableRecordingInstructions } from '../../utils/tableRecording.js';
 
 // 在解析响应后添加验证
 function validateActions(actions) {
@@ -296,6 +297,15 @@ export async function rebuildTableActions(force = false, silentUpdate = USER.tab
 
         // 搜索userPrompt中的$0和$1字段，将$0替换成originText，将$1替换成lastChats，将$2替换成空表头
         userPrompt = replacePrompt(userPrompt);
+        const recordingRules = latestTables.map(table => {
+            const rules = getTableRecordingInstructions(table.getHeader(), true);
+            return rules ? `${table.name}\n${rules}` : '';
+        }).filter(Boolean).join('\n');
+        if (recordingRules) {
+            const instructions = '整理只采纳有依据的事件，原有记录按各表职责保留。\n' + recordingRules;
+            if (Array.isArray(parsedSystemPrompt)) parsedSystemPrompt.unshift({ role: 'system', content: instructions });
+            else parsedSystemPrompt += '\n\n' + instructions;
+        }
 
         // console.log('userPrompt:', userPrompt);
 
@@ -363,12 +373,12 @@ export async function rebuildTableActions(force = false, silentUpdate = USER.tab
         if (cleanContentTable) {
             try {
                 // Reject malformed output before touching any existing sheet.
-                const prepared = validateRebuiltTables(cleanContentTable, latestTables);
+                const prepared = applyRebuildRecordingRules(validateRebuiltTables(cleanContentTable, latestTables), latestTables);
 
                 // 如果不是静默更新，显示操作确认
                 if (!silentUpdate) {
                     // 将uniqueActions内容推送给用户确认是否继续
-                    const confirmContent = confirmTheOperationPerformed(cleanContentTable);
+                    const confirmContent = confirmTheOperationPerformed(prepared.map(({ sheet, columns, content }) => ({ tableName: sheet.name, columns, content })));
                     const tableRefreshPopup = new EDITOR.Popup(confirmContent, EDITOR.POPUP_TYPE.TEXT, '', { okButton: "继续", cancelButton: "取消" });
                     EDITOR.clear();
                     await tableRefreshPopup.show();
@@ -384,18 +394,29 @@ export async function rebuildTableActions(force = false, silentUpdate = USER.tab
                     if (!sameTableContext(requestContext, USER.getContext().chat, piece))
                         throw new Error('聊天或表格已变化，本次整理结果未写入');
                     const backups = prepared.map(({ sheet }) => ({ sheet, data: sheet.filterSavingData() }));
-                    const oldHashes = JSON.parse(JSON.stringify(piece.hash_sheets ?? {}));
+                    const savedTables = BASE.sheetsData.context;
+                    const oldHashes = piece.hash_sheets;
+                    const pendingHashes = { ...oldHashes };
+                    let pendingTables = [...savedTables];
+                    BASE.sheetsData.context = pendingTables;
+                    piece.hash_sheets = pendingHashes;
                     try {
                         for (const { sheet, columns, content } of prepared) {
                             sheet.rebuildHashSheetByValueSheet([columns, ...content].map(row => ['', ...row]));
-                            if (sheet.save(piece, true) === false) throw new Error(`表格「${sheet.name}」保存失败`);
+                            const saved = sheet.save(piece, true);
+                            pendingTables = BASE.sheetsData.context;
+                            if (saved === false) throw new Error(`表格「${sheet.name}」保存失败`);
                         }
+                        await USER.getContext().saveChat();
                     } catch (error) {
-                        for (const { sheet, data } of backups) { sheet.loadJson(data); sheet.save(piece, true); }
-                        piece.hash_sheets = oldHashes;
+                        if (USER.getContext().chat === requestContext.chat && piece.hash_sheets === pendingHashes && BASE.sheetsData.context === pendingTables) {
+                            for (const { sheet, data } of backups) sheet.loadJson(data);
+                            BASE.sheetsData.context = savedTables;
+                            if (oldHashes === undefined) delete piece.hash_sheets;
+                            else piece.hash_sheets = oldHashes;
+                        }
                         throw error;
                     }
-                    await USER.getContext().saveChat(); // 等待保存完成
                 } else {
                     throw new Error("聊天记录为空，请至少有一条聊天记录后再总结");
                 }
@@ -840,18 +861,19 @@ export async function triggerStepByStepNow() {
 }
 
 export async function executeIncrementalUpdateFromSummary({
-    chat, floor, target, sheets, savedTables, visibleHistory, originTableText, useMainAPI, isSilentMode, canApply,
+    chat, floor, target, sheets, savedTables, visibleHistory, originTableText, userText, useMainAPI, isSilentMode, canApply,
 }) {
     try {
         const separateReadContextLayers = Number($('#separateReadContextLayers').val());
         const contextChats = visibleHistory.length && separateReadContextLayers > 0
             ? await getRecentChatHistory(visibleHistory, separateReadContextLayers, true)
             : '';
-        const summaryChats = stripTableEditBlocks(target.mes, true).trim();
-        if (!summaryChats) {
+        const reply = stripTableEditBlocks(target.mes, true).trim();
+        if (!reply && !userText?.trim()) {
             EDITOR.warning('本楼没有可用于填表的正文。');
             return 'error';
         }
+        const summaryChats = userText?.trim() ? `本轮用户消息：\n${userText}\n\n本楼 AI 回复：\n${reply}` : reply;
 
         // 获取角色世界书内容
         let lorebookContent = '';
@@ -898,9 +920,10 @@ export async function executeIncrementalUpdateFromSummary({
         }
 
         const placeholder = /(?<!\\)\$([0-4])/g;
-        const includesTable = promptMessages.some(msg =>
-            typeof msg?.content === 'string' && [...msg.content.matchAll(placeholder)].some(match => match[1] === '0'));
-        const finalPrompt = initTableData(undefined, false, includesTable ? '表格数据已在本次请求中提供。' : originTableText);
+        const placeholders = new Set(promptMessages.flatMap(msg => typeof msg?.content === 'string'
+            ? [...msg.content.matchAll(placeholder)].map(match => match[1]) : []));
+        const finalPrompt = placeholders.has('3') ? initTableData(undefined, false,
+            placeholders.has('0') ? '表格数据已在本次请求中提供。' : originTableText) : '';
         const parts = [originTableText, contextChats, summaryChats, finalPrompt, lorebookContent];
 
         // 完整处理消息数组，替换每个消息中的占位符
@@ -910,6 +933,8 @@ export async function executeIncrementalUpdateFromSummary({
                 ? msg.content.replace(placeholder, (_, index) => parts[index])
                 : '',
         }));
+        if (!placeholders.has('3'))
+            processedMessages.unshift({ role: 'system', content: tableRecordingInstructions });
 
         // 将处理后的完整消息数组传递给API请求处理函数
         systemPromptForApi = processedMessages;
