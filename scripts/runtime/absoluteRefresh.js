@@ -10,7 +10,7 @@ import { Form } from '../../components/formManager.js';
 import { refreshRebuildTemplate } from "../settings/userExtensionSetting.js"
 import { safeParse } from '../../utils/stringUtil.js';
 import { escapeHtml } from '../../utils/escapeHtml.js';
-import { captureTableContext, sameTableContext, validateRebuiltTables } from '../../utils/tableSafety.js';
+import { captureTableContext, sameTableContext, validateRebuiltTables, requestScopedTableFill } from '../../utils/tableSafety.js';
 
 // 在解析响应后添加验证
 function validateActions(actions) {
@@ -931,13 +931,8 @@ export async function executeIncrementalUpdateFromSummary({
         let rawContent;
         if (useMainAPI) { // Using Main API
             try {
-                // If it's step-by-step summary, systemPromptForApi is already the message array
-                // Pass the array as the first arg and null/empty as the second for multi-message format
-                // Otherwise, pass the separate system and user prompts for normal refresh
-                rawContent = await handleMainAPIRequest(
-                    systemPromptForApi,
-                    null,
-                    isSilentMode
+                rawContent = await requestScopedTableFill(
+                    systemPromptForApi, messages => handleMainAPIRequest(messages, null, isSilentMode),
                 );
                 if (rawContent === 'suspended') {
                     EDITOR.info('操作已取消 (主API)');
@@ -999,10 +994,15 @@ export async function executeIncrementalUpdateFromSummary({
                 BASE.sheetsData.context === writtenTables && target.hash_sheets === writtenHashes) restore();
             throw error;
         }
-        if (USER.getContext().chat === chat) {
+        if (USER.getContext().chat === chat && chat[floor] === target) {
             DERIVED.any.chatSheetMap = {};
-            BASE.refreshContextView();
-            updateSystemMessageTableStatus();
+            try {
+                await BASE.refreshContextView(floor);
+            } catch (error) {
+                console.error('填表成功后刷新表格失败:', error);
+                EDITOR.warning(`第 ${floor} 楼已保存，请重新打开这一楼的表格查看。`);
+                return 'success';
+            }
         }
         EDITOR.success(`独立填表完成（第 ${floor} 楼）！`);
         return 'success';

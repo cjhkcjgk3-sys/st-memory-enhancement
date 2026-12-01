@@ -109,7 +109,7 @@ export async function TableTwoStepSummary(mode, requestedFloor) {
                     sameTableContext(baseSnapshot, chat, priorPiece))),
         });
         if (result === 'success' && requestedFloor === undefined && USER.getContext().chat === chat &&
-            chat.findLastIndex(isVisibleReply) === floor) {
+            chat.findLastIndex(isVisibleReply) === floor && USER.getChatPiece().piece === target) {
             reloadCurrentChat();
         }
     } catch (error) {

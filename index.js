@@ -10,6 +10,7 @@ import { initRefreshTypeSelector } from './scripts/runtime/absoluteRefresh.js';
 import {refreshTempView, updateTableContainerPosition} from "./scripts/editor/tableTemplateEditView.js";
 import { functionToBeRegistered } from "./services/debugs.js";
 import { parseLooseDict, replaceUserTag } from "./utils/stringUtil.js";
+import { consumeTableFillMarker } from "./utils/tableSafety.js";
 import {executeTranslation} from "./services/translate.js";
 import applicationFunctionManager from "./services/appFuncManager.js"
 import {SheetBase} from "./core/table/base.js";
@@ -19,7 +20,7 @@ import { initExternalDataAdapter } from './external-data-adapter.js';
 
 console.log("______________________记忆插件：开始加载______________________")
 
-const VERSION = '2.2.21'
+const VERSION = '2.2.22'
 
 const editErrorInfo = {
     forgotCommentTag: false,
@@ -714,6 +715,7 @@ function getMesRole() {
  */
 async function onChatCompletionPromptReady(eventData) {
     try {
+        if (consumeTableFillMarker(eventData.chat)) return;
         // 优先处理分步填表模式
         if (USER.tableBaseSetting.step_by_step === true) {
             // 仅当插件和AI读表功能开启,注入模式不是关闭注入时才注入

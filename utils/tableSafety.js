@@ -11,6 +11,38 @@ export function sameTableContext(snapshot, chat, piece) {
         && JSON.stringify(piece.hash_sheets ?? null) === snapshot.hashes;
 }
 
+const tableFillMarkers = new Set();
+
+// 主 API 会重新组装消息数组，使用临时标记识别这次已有独立表格上下文的请求。
+export async function requestScopedTableFill(messages, send) {
+    const index = messages.findLastIndex(message => typeof message.content === 'string' && message.content.trim());
+    if (index < 0) throw new Error('独立填表提示词为空');
+    const marker = `<!-- st-memory-table-fill:${Math.random().toString(36).slice(2)} -->`;
+    const tagged = messages.map((message, position) => position === index
+        ? { ...message, content: marker + '\n' + message.content }
+        : { ...message });
+    tableFillMarkers.add(marker);
+    try {
+        return await send(tagged);
+    } finally {
+        tableFillMarkers.delete(marker);
+    }
+}
+
+export function consumeTableFillMarker(messages) {
+    if (!Array.isArray(messages) || !tableFillMarkers.size) return false;
+    let found = false;
+    for (const message of messages) {
+        if (typeof message?.content !== 'string') continue;
+        for (const marker of tableFillMarkers) {
+            if (!message.content.includes(marker)) continue;
+            message.content = message.content.replaceAll(marker + '\n', '').replaceAll(marker, '');
+            found = true;
+        }
+    }
+    return found;
+}
+
 // A rebuild may update existing rows, but may not silently change the schema.
 export function validateRebuiltTables(tables, sheets) {
     if (!Array.isArray(tables) || !tables.length) throw new Error('整理结果中没有有效表格');
